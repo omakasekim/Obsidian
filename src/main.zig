@@ -15,7 +15,7 @@ pub const parse = @import("parse.zig");
 pub const listing = @import("listing.zig");
 pub const fuzz = @import("fuzz.zig");
 
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 
 const Writer = std.Io.Writer;
 
@@ -391,6 +391,35 @@ fn cmdBench(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]
     }
     const compile_ns = elapsedNs(io, t0);
 
+    // 2b. Same pipeline, loading into a reused code pool.
+    var pool = exec_mem.CodePool.init(gpa);
+    defer pool.deinit();
+    t0 = std.Io.Clock.Timestamp.now(io, .awake);
+    for (0..compiles) |_| {
+        var c = try compiler.compile(gpa, &p.func, .{ .arch = compiler.Arch.native().? });
+        var pf = try compiler.PooledFunction.fromCode(&pool, c.code, 1);
+        pf.deinit(&pool);
+        c.deinit(gpa);
+    }
+    const pooled_compile_ns = elapsedNs(io, t0);
+
+    // 2c. Load only: fresh mapping per function versus the pool.
+    var cc = try compiler.compile(gpa, &p.func, .{ .arch = compiler.Arch.native().? });
+    defer cc.deinit(gpa);
+    const loads: u64 = 20_000;
+    t0 = std.Io.Clock.Timestamp.now(io, .awake);
+    for (0..loads) |_| {
+        var lf = try compiler.JitFunction.fromCode(cc.code, 1);
+        lf.deinit();
+    }
+    const load_ns = elapsedNs(io, t0);
+    t0 = std.Io.Clock.Timestamp.now(io, .awake);
+    for (0..loads) |_| {
+        var lf = try compiler.PooledFunction.fromCode(&pool, cc.code, 1);
+        lf.deinit(&pool);
+    }
+    const pooled_load_ns = elapsedNs(io, t0);
+
     // 3. Loop throughput: JIT-compiled code versus the reference interpreter.
     var jf = try compiler.jit(gpa, &p.func, .{});
     defer jf.deinit();
@@ -414,6 +443,9 @@ fn cmdBench(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]
     }.div;
     const call_overhead = f(call_ns, calls);
     const compile_us = f(compile_ns, compiles) / 1000.0;
+    const pooled_compile_us = f(pooled_compile_ns, compiles) / 1000.0;
+    const load_us = f(load_ns, loads) / 1000.0;
+    const pooled_load_us = f(pooled_load_ns, loads) / 1000.0;
     const jit_iter = f(jit_ns, @intCast(jit_n));
     const interp_iter = f(interp_ns, @intCast(interp_n));
     const speedup = interp_iter / @max(jit_iter, 1e-9);
@@ -421,17 +453,21 @@ fn cmdBench(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]
     if (o.json) {
         try out.print("{{\"version\":\"{s}\",\"arch\":\"{t}\",\"os\":\"{t}\",\"wx_strategy\":\"{t}\",\"mode\":\"{t}\"," ++
             "\"call_iterations\":{d},\"call_overhead_ns\":{d:.3}," ++
-            "\"compile_iterations\":{d},\"compile_us\":{d:.3},\"code_bytes\":{d}," ++
+            "\"compile_iterations\":{d},\"compile_us\":{d:.3},\"pooled_compile_us\":{d:.3},\"code_bytes\":{d}," ++
+            "\"load_iterations\":{d},\"load_us\":{d:.3},\"pooled_load_us\":{d:.3}," ++
             "\"jit_loop_iterations\":{d},\"jit_ns_per_iter\":{d:.3}," ++
             "\"interp_loop_iterations\":{d},\"interp_ns_per_iter\":{d:.3},\"speedup\":{d:.1}}}\n", .{
-            version, builtin.cpu.arch, builtin.os.tag, exec_mem.strategy, builtin.mode,
-            calls,   call_overhead,    compiles,       compile_us,        code_bytes,
-            jit_n,   jit_iter,         interp_n,       interp_iter,       speedup,
+            version,    builtin.cpu.arch, builtin.os.tag, exec_mem.strategy, builtin.mode,
+            calls,      call_overhead,    compiles,       compile_us,        pooled_compile_us,
+            code_bytes, loads,            load_us,        pooled_load_us,    jit_n,
+            jit_iter,   interp_n,         interp_iter,    speedup,
         });
     } else {
         try out.print("Obsidian {s} on {t}-{t} ({t} build, W^X via {t})\n", .{ version, builtin.cpu.arch, builtin.os.tag, builtin.mode, exec_mem.strategy });
         try out.print("  call overhead:     {d:.2} ns/call over {d} calls\n", .{ call_overhead, calls });
         try out.print("  compile + load:    {d:.2} us per function ({d} bytes, {d} runs)\n", .{ compile_us, code_bytes, compiles });
+        try out.print("  ... with CodePool: {d:.2} us per function\n", .{pooled_compile_us});
+        try out.print("  load only:         {d:.3} us fresh mapping, {d:.3} us CodePool ({d} runs)\n", .{ load_us, pooled_load_us, loads });
         try out.print("  JIT loop:          {d:.3} ns/iteration (sum_squares, n = {d})\n", .{ jit_iter, jit_n });
         try out.print("  interpreter loop:  {d:.3} ns/iteration (n = {d})\n", .{ interp_iter, interp_n });
         try out.print("  JIT speedup:       {d:.1}x\n", .{speedup});

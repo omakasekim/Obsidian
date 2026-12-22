@@ -19,7 +19,8 @@ Obsidian은 외부 의존성이 전혀 없는 베어메탈 중간 표현(IR) 로
 ## 성능
 
 - **호출 오버헤드 (Invocation Latency)**: Apple Silicon Mac에서 JIT 호출당 약 0.7~1.2ns, GitHub ubuntu x86_64 러너에서 약 1.1ns (`obsidian bench --json`의 `call_overhead_ns`).
-- **컴파일 속도 (Compile Speed)**: 벤치마크 프로그램의 최적화, 레지스터 할당, 코드 생성에 약 19마이크로초 (`compile_us`). JIT 코드는 IR 인터프리터보다 약 30배 빠릅니다.
+- **컴파일 속도 (Compile Speed)**: 벤치마크 프로그램의 최적화, 레지스터 할당, 코드 생성과 새 매핑으로의 로드에 약 14~19마이크로초 (`compile_us`), 재사용되는 `CodePool`에 로드하면 약 5마이크로초 (`pooled_compile_us`). JIT 코드는 IR 인터프리터보다 약 30배 빠릅니다.
+- **로드 시간 (Load Time)**: 64바이트 코드를 새 `ExecMemory` 매핑에 올리는 데 Apple Silicon Mac에서 약 6~8마이크로초 (`load_us`), `CodePool` 로드와 해제는 매핑이 없어 약 0.4마이크로초 (`pooled_load_us`). 0.3.0의 `exec_mem.CodePool`은 W^X를 유지하면서 실행 페이지를 재사용합니다.
 
 ## 빌드 및 사용법
 

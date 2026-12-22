@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-22
+
+### Added
+- `exec_mem.CodePool`: executable chunks that stay mapped and are handed out as blocks, so loading a function maps nothing. W^X is kept: `MAP_JIT` with per-thread write toggling on macOS/AArch64; page-granular blocks switched RW then RX with `mprotect` elsewhere, so other blocks are never writable. Freed blocks are coalesced, reused lowest address first, and trap-filled on `map_jit`.
+- `compiler.PooledFunction` and `compiler.jitPooled` load compiled code into a pool. `ExecMemory`, `JitFunction` and `jit` are unchanged.
+- `bench` reports `pooled_compile_us`, `load_us` and `pooled_load_us`. On an Apple Silicon Mac (ReleaseFast) compile + load went from about 14 us to about 5 us, and load + unload of 64 bytes from about 6.4-7.9 us (fresh mapping) to about 0.42 us (pool).
+
+### Fixed
+- `ExecMemory.reserve` panicked with an integer overflow on capacities near `maxInt(usize)` (page rounding). It now returns `error.CodeTooLarge` for anything above 1 GiB (`exec_mem.max_capacity`).
+
 ## [0.2.0] - 2026-11-20
 
 ### Added

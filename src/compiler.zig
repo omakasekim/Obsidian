@@ -109,6 +109,38 @@ pub const JitFunction = struct {
     }
 };
 
+/// A compiled function loaded into a shared `exec_mem.CodePool`. Loading
+/// reuses the pool's executable pages instead of mapping new ones.
+pub const PooledFunction = struct {
+    code: exec_mem.CodePool.Code,
+    num_params: u8,
+
+    pub fn fromCode(pool: *exec_mem.CodePool, code: []const u8, num_params: u8) !PooledFunction {
+        return .{ .code = try pool.load(code), .num_params = num_params };
+    }
+
+    pub fn call(self: *const PooledFunction, args: []const i64) error{ArgumentCountMismatch}!i64 {
+        if (args.len != self.num_params) return error.ArgumentCountMismatch;
+        return ir.callAddr(self.code.entryAddress(), args);
+    }
+
+    /// Returns the function's block to `pool`; it must not be called again.
+    pub fn deinit(self: *PooledFunction, pool: *exec_mem.CodePool) void {
+        pool.release(self.code);
+        self.* = undefined;
+    }
+};
+
+/// Like `jit`, but loads the code into `pool`.
+pub fn jitPooled(gpa: std.mem.Allocator, pool: *exec_mem.CodePool, f: *const ir.Function, opts: Options) !PooledFunction {
+    const arch = Arch.native() orelse return error.UnsupportedArchitecture;
+    var o = opts;
+    o.arch = arch;
+    var c = try compile(gpa, f, o);
+    defer c.deinit(gpa);
+    return PooledFunction.fromCode(pool, c.code, f.num_params);
+}
+
 /// Compiles `f` for the host architecture and loads it.
 pub fn jit(gpa: std.mem.Allocator, f: *const ir.Function, opts: Options) !JitFunction {
     const arch = Arch.native() orelse return error.UnsupportedArchitecture;
@@ -199,6 +231,28 @@ test "pipeline compiles a loop for both targets and runs it natively" {
             }
         }
     }
+}
+
+test "pooled functions match the interpreter and reuse pages" {
+    if (Arch.native() == null or !exec_mem.supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var f = try buildSumTo(gpa);
+    defer f.deinit(gpa);
+    var pool = exec_mem.CodePool.init(gpa);
+    defer pool.deinit();
+    var first: usize = 0;
+    for (0..50) |round| {
+        var j = try jitPooled(gpa, &pool, &f, .{ .max_regs = if (round % 2 == 0) null else 1 });
+        defer j.deinit(&pool);
+        if (round == 0) first = j.code.addr;
+        try std.testing.expectEqual(first, j.code.addr);
+        for ([_]i64{ 0, 3, 1000 }) |n| {
+            const want = (try interp.run(gpa, &f, &.{n}, 1 << 20)).value;
+            try std.testing.expectEqual(want, try j.call(&.{n}));
+        }
+        try std.testing.expectError(error.ArgumentCountMismatch, j.call(&.{}));
+    }
+    try std.testing.expectEqual(@as(usize, 1), pool.chunks.items.len);
 }
 
 test "builtin host functions" {

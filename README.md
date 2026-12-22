@@ -15,7 +15,8 @@ Obsidian provides a zero-dependency, bare-metal intermediate representation lowe
 ## Performance
 
 - **Invocation Latency**: about 0.7 to 1.2 ns per JIT call on an Apple Silicon Mac and about 1.1 ns on the GitHub ubuntu x86_64 runner (`obsidian bench --json`, `call_overhead_ns`).
-- **Compile Speed**: about 19 microseconds to optimize, allocate and emit the benchmark program (`compile_us`), and JIT code runs the benchmark loop about 30 times faster than the IR interpreter.
+- **Compile Speed**: about 14 to 19 microseconds to optimize, allocate, emit and load the benchmark program into a fresh mapping (`compile_us`), and about 5 microseconds when it is loaded into a reused `CodePool` (`pooled_compile_us`). JIT code runs the benchmark loop about 30 times faster than the IR interpreter.
+- **Load Time**: loading 64 bytes of code into a fresh `ExecMemory` mapping costs about 6 to 8 microseconds on an Apple Silicon Mac (`load_us`, mostly `mmap`/`munmap` and first-touch page faults); a `CodePool` load plus release costs about 0.4 microseconds (`pooled_load_us`) because it maps nothing.
 
 ## Building
 
@@ -51,6 +52,20 @@ text IR -> parser -> verifier -> optimizer -> linear-scan allocator -> x86_64 / 
 - **Register allocation** (`src/regalloc.zig`): linear scan over liveness-derived intervals, with separate read and write positions per instruction. Values live across a call only receive callee-saved registers; under pressure the interval with the furthest end is spilled to a stack slot, and slots are reused. Every allocation is checked for conflicts before code generation.
 - **Back ends** (`src/x86.zig`, `src/a64.zig`): System V x86_64 and AAPCS64 code generation with frames, callee-saved register saving, spill slots, forward and backward branches, and parallel-move resolution (`src/moves.zig`) for parameters and call arguments. Encodings are covered by golden byte tests that were cross-checked against `llvm-mc`.
 - **Reference interpreter** (`src/interp.zig`) with a fuel limit, used as the oracle for testing.
+
+## Code pool (0.3.0)
+
+`exec_mem.CodePool` keeps executable chunks (256 KiB by default) mapped and hands out blocks from them, so repeated compiles do not map and unmap memory each time. `ExecMemory`, `JitFunction` and `jit` are unchanged; the pooled path is opt-in (`src/exec_mem.zig`, `src/compiler.zig`):
+
+```zig
+var pool = exec_mem.CodePool.init(gpa);
+defer pool.deinit();
+var f = try compiler.jitPooled(gpa, &pool, &func, .{});
+defer f.deinit(&pool);
+const r = try f.call(&.{10});
+```
+
+W^X is kept the same way as for `ExecMemory`. On macOS/AArch64 the chunks are `MAP_JIT` mappings and a load writes between `pthread_jit_write_protect_np(0)` and `(1)` with no system call, so other threads keep running code from the pool. Elsewhere chunks start with no access, every block is a whole number of pages, and a load switches only that block's pages to read/write and then to read/execute. Released blocks are merged with free neighbours and reused lowest address first; on `map_jit` they are filled with `brk #0` so a stale function pointer traps. A pool is not thread-safe, and chunks are unmapped only by `deinit`. `ExecMemory.reserve` and `CodePool.load` reject sizes above 1 GiB (`exec_mem.max_capacity`) with `error.CodeTooLarge`.
 
 ### Program files
 
@@ -98,7 +113,8 @@ Operands may be variables or integer literals (decimal or `0x` hex, optionally n
 ./zig-out/bin/obsidian fuzz --seed 7 --count 20000
 ./zig-out/bin/obsidian fuzz --count 200 --json
 
-# Benchmarks: call overhead, compile+load time, JIT vs interpreter loop speed
+# Benchmarks: call overhead, compile+load time (fresh mapping and CodePool),
+# load-only time, JIT vs interpreter loop speed
 ./zig-out/bin/obsidian bench --json
 
 ./zig-out/bin/obsidian version
@@ -115,7 +131,7 @@ Example `dump` excerpt (x86_64):
   001d:  49 01 f9                       add r9, rdi
 ```
 
-`bench --json` prints one JSON object with the fields `version`, `arch`, `os`, `wx_strategy`, `mode`, `call_iterations`, `call_overhead_ns`, `compile_iterations`, `compile_us`, `code_bytes`, `jit_loop_iterations`, `jit_ns_per_iter`, `interp_loop_iterations`, `interp_ns_per_iter` and `speedup`.
+`bench --json` prints one JSON object with the fields `version`, `arch`, `os`, `wx_strategy`, `mode`, `call_iterations`, `call_overhead_ns`, `compile_iterations`, `compile_us`, `pooled_compile_us`, `code_bytes`, `load_iterations`, `load_us`, `pooled_load_us`, `jit_loop_iterations`, `jit_ns_per_iter`, `interp_loop_iterations`, `interp_ns_per_iter` and `speedup`.
 
 ### Testing
 
