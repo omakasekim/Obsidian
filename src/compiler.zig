@@ -281,3 +281,42 @@ test "listing records every machine instruction" {
         try std.testing.expectEqual(c.code.len, covered);
     }
 }
+
+fn exerciseAllocations(gpa: std.mem.Allocator, source: []const u8) !void {
+    const parser = @import("parse.zig");
+    var diag: parser.Diagnostic = .{};
+    var p = try parser.parse(gpa, source, &builtin_hosts, &diag);
+    defer p.deinit(gpa);
+    for ([_]Arch{ .x86_64, .aarch64 }) |arch| {
+        var listing = Listing.init(gpa);
+        defer listing.deinit();
+        var c = try compile(gpa, &p.func, .{ .arch = arch, .max_regs = 2, .listing = &listing });
+        c.deinit(gpa);
+    }
+    if (Arch.native() != null and exec_mem.supported) {
+        var pool = exec_mem.CodePool.init(gpa);
+        defer pool.deinit();
+        var j = try jitPooled(gpa, &pool, &p.func, .{});
+        defer j.deinit(&pool);
+        try std.testing.expectEqual(@as(i64, 30), try j.call(&.{5}));
+    }
+    try std.testing.expectEqual(@as(i64, 30), (try interp.run(gpa, &p.func, &.{5}, 1000)).value);
+}
+
+test "every allocation failure is reported without a leak" {
+    const source =
+        \\fn f(n) {
+        \\    s = 0
+        \\loop:
+        \\    br le n, 0, done
+        \\    t = call max(n, 1)
+        \\    u = mul t, 2
+        \\    s = add s, u
+        \\    n = sub n, 1
+        \\    jmp loop
+        \\done:
+        \\    ret s
+        \\}
+    ;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseAllocations, .{source});
+}

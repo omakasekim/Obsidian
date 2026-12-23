@@ -110,30 +110,25 @@ pub const Liveness = struct {
     pub fn compute(gpa: std.mem.Allocator, f: *const ir.Function, cfg: *const Cfg) !Liveness {
         const n = cfg.blocks.len;
         const nv = f.num_vregs;
-        var self: Liveness = .{
-            .live_in = try gpa.alloc(BitSet, n),
-            .live_out = try gpa.alloc(BitSet, n),
-        };
+        const live_in = try gpa.alloc(BitSet, n);
+        errdefer gpa.free(live_in);
+        const live_out = try gpa.alloc(BitSet, n);
+        errdefer gpa.free(live_out);
+        var self: Liveness = .{ .live_in = live_in, .live_out = live_out };
         var initialized: usize = 0;
-        errdefer {
-            for (0..initialized) |i| {
-                self.live_in[i].deinit(gpa);
-                self.live_out[i].deinit(gpa);
-            }
-            gpa.free(self.live_in);
-            gpa.free(self.live_out);
-        }
+        errdefer for (0..initialized) |i| {
+            live_in[i].deinit(gpa);
+            live_out[i].deinit(gpa);
+        };
         const gen = try gpa.alloc(BitSet, n);
+        defer gpa.free(gen);
         const keep = try gpa.alloc(BitSet, n);
+        defer gpa.free(keep);
         var gk_init: usize = 0;
-        defer {
-            for (0..gk_init) |i| {
-                gen[i].deinit(gpa);
-                keep[i].deinit(gpa);
-            }
-            gpa.free(gen);
-            gpa.free(keep);
-        }
+        defer for (0..gk_init) |i| {
+            gen[i].deinit(gpa);
+            keep[i].deinit(gpa);
+        };
         for (0..n) |i| {
             gen[i] = try BitSet.initEmpty(gpa, nv);
             keep[i] = BitSet.initFull(gpa, nv) catch |e| {

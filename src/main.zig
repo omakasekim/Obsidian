@@ -34,25 +34,27 @@ const sum_squares_src =
     \\}
 ;
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) u8 {
     const gpa = init.gpa;
     const io = init.io;
-    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    const argv = init.minimal.args.toSlice(init.arena.allocator()) catch {
+        std.debug.print("error: out of memory\n", .{});
+        return 1;
+    };
 
     var out_buf: [8192]u8 = undefined;
     var out_file = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const out = &out_file.interface;
-    defer out.flush() catch {};
 
     if (argv.len < 2) {
-        printUsage();
-        return;
+        std.debug.print(usage, .{version});
+        return 1;
     }
     const cmd: []const u8 = argv[1];
     const rest = argv[2..];
 
     const result = if (std.mem.eql(u8, cmd, "exec"))
-        cmdExec(rest)
+        cmdExec(out, rest)
     else if (std.mem.eql(u8, cmd, "bench"))
         cmdBench(gpa, io, out, rest)
     else if (std.mem.eql(u8, cmd, "run"))
@@ -62,36 +64,42 @@ pub fn main(init: std.process.Init) !void {
     else if (std.mem.eql(u8, cmd, "fuzz"))
         cmdFuzz(gpa, io, out, rest)
     else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version")) blk: {
-        out.print("obsidian {s}\n", .{version}) catch {};
-        break :blk {};
+        break :blk out.print("obsidian {s}\n", .{version});
+    } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) blk: {
+        break :blk out.print(usage, .{version});
     } else blk: {
-        printUsage();
-        break :blk {};
+        std.debug.print(usage, .{version});
+        break :blk report("unknown command '{s}'", .{cmd});
     };
+    var code: u8 = 0;
     result catch |e| {
-        out.flush() catch {};
+        code = 1;
         switch (e) {
-            error.Reported => {},
+            error.Reported, error.WriteFailed => {},
             else => std.debug.print("error: {t}\n", .{e}),
         }
-        std.process.exit(1);
     };
+    out.flush() catch {
+        std.debug.print("error: cannot write the output\n", .{});
+        return 1;
+    };
+    return code;
 }
 
-fn printUsage() void {
-    std.debug.print(
-        \\Obsidian {s}: Dual-Target (x86_64 / AArch64) Micro-JIT Engine
-        \\Usage:
-        \\  obsidian exec [add|sub|mul] [a] [b]
-        \\  obsidian run <file.oir> [args...] [--no-opt] [--regs N] [--interp] [--check]
-        \\  obsidian dump <file.oir> [--target x86_64|aarch64] [--no-opt] [--regs N]
-        \\  obsidian fuzz [--seed S] [--count N] [--json]
-        \\  obsidian bench [--json]
-        \\  obsidian version
-        \\  obsidian --help
-        \\
-    , .{version});
-}
+const usage =
+    \\Obsidian {s}: Dual-Target (x86_64 / AArch64) Micro-JIT Engine
+    \\Usage:
+    \\  obsidian exec <add|sub|mul> <a> <b>
+    \\  obsidian run <file.oir> [args...] [--no-opt] [--regs N] [--interp] [--check]
+    \\  obsidian dump <file.oir> [--target x86_64|aarch64] [--no-opt] [--regs N]
+    \\  obsidian fuzz [--seed S] [--count N] [--json]
+    \\  obsidian bench [--json]
+    \\  obsidian version
+    \\  obsidian --help
+    \\
+    \\Exit codes: 0 success, 1 any error, mismatch or bad usage
+    \\
+;
 
 fn report(comptime fmt: []const u8, args: anytype) error{Reported} {
     std.debug.print("error: " ++ fmt ++ "\n", args);
@@ -111,13 +119,18 @@ const CommonOpts = struct {
     count: u64 = 1000,
 };
 
-fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !CommonOpts {
+/// `allowed` lists the options the command understands. Others are errors, so
+/// an option without effect is not mistaken for one that worked.
+fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8, allowed: []const []const u8) !CommonOpts {
     var o: CommonOpts = .{};
     errdefer o.positional.deinit(gpa);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a: []const u8 = args[i];
         if (std.mem.startsWith(u8, a, "--")) {
+            for (allowed) |known| {
+                if (std.mem.eql(u8, a, known)) break;
+            } else return report("unknown option '{s}'", .{a});
             const needs_value = std.mem.eql(u8, a, "--regs") or std.mem.eql(u8, a, "--target") or
                 std.mem.eql(u8, a, "--seed") or std.mem.eql(u8, a, "--count");
             var value: []const u8 = "";
@@ -143,7 +156,7 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !CommonOpts {
             } else if (std.mem.eql(u8, a, "--count")) {
                 o.count = std.fmt.parseInt(u64, value, 10) catch return report("invalid --count value '{s}'", .{value});
             } else {
-                return report("unknown option '{s}'", .{a});
+                unreachable; // not in any `allowed` list
             }
         } else if (o.file == null) {
             o.file = a;
@@ -157,11 +170,11 @@ fn parseOpts(gpa: std.mem.Allocator, args: []const [:0]const u8) !CommonOpts {
 fn loadProgram(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source_out: *[]u8) !parse.Parsed {
     const source = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch |e|
         return report("cannot read '{s}': {t}", .{ path, e });
+    errdefer gpa.free(source); // after the message, which quotes the source
     source_out.* = source;
     var diag: parse.Diagnostic = .{};
     return parse.parse(gpa, source, &compiler.builtin_hosts, &diag) catch |e| switch (e) {
         error.SyntaxError => {
-            gpa.free(source);
             if (diag.line != 0) {
                 std.debug.print("{s}:{d}: error: {s}", .{ path, diag.line, diag.message });
             } else {
@@ -171,15 +184,18 @@ fn loadProgram(gpa: std.mem.Allocator, io: std.Io, path: []const u8, source_out:
             std.debug.print("\n", .{});
             return error.Reported;
         },
-        else => {
-            gpa.free(source);
-            return e;
-        },
+        else => return e,
     };
 }
 
+/// Integers as in programs, and also `0b` and `0o`.
+fn parseArg(text: []const u8) ?i64 {
+    if (std.mem.indexOfScalar(u8, text, '_') != null) return null;
+    return parse.parseInt(text) orelse (std.fmt.parseInt(i64, text, 0) catch null);
+}
+
 fn cmdRun(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]const u8) !void {
-    var o = try parseOpts(gpa, args);
+    var o = try parseOpts(gpa, args, &.{ "--no-opt", "--regs", "--interp", "--check" });
     defer o.positional.deinit(gpa);
     const path = o.file orelse return report("run needs a program file", .{});
     var source: []u8 = &.{};
@@ -191,7 +207,7 @@ fn cmdRun(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]co
         return report("'{s}' takes {d} argument(s), got {d}", .{ p.name, p.func.num_params, o.positional.items.len });
     var values: [ir.max_params]i64 = undefined;
     for (o.positional.items, 0..) |s, i| {
-        values[i] = std.fmt.parseInt(i64, s, 0) catch return report("invalid integer argument '{s}'", .{s});
+        values[i] = parseArg(s) orelse return report("invalid integer argument '{s}'", .{s});
     }
     const in = values[0..p.func.num_params];
 
@@ -204,10 +220,15 @@ fn cmdRun(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]co
     var jf = compiler.jit(gpa, &p.func, .{ .optimize = o.optimize, .max_regs = o.max_regs }) catch |e|
         return report("JIT compilation failed: {t}", .{e});
     defer jf.deinit();
+    // The interpreter goes first: it stops a program that never ends, which
+    // native code would run forever.
+    const checked = if (o.check)
+        interp.run(gpa, &p.func, in, fuel) catch |e| return report("interpreter: {t}", .{e})
+    else
+        null;
     const value = try jf.call(in);
     try out.print("{d}\n", .{value});
-    if (o.check) {
-        const r = interp.run(gpa, &p.func, in, fuel) catch |e| return report("interpreter: {t}", .{e});
+    if (checked) |r| {
         if (r.value != value) return report("native result {d} differs from interpreter result {d}", .{ value, r.value });
         try out.print("check: native result matches the interpreter ({d} IR steps)\n", .{r.steps});
     }
@@ -225,9 +246,10 @@ fn locName(buf: []u8, arch: compiler.Arch, l: regalloc.Loc) []const u8 {
 }
 
 fn cmdDump(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]const u8) !void {
-    var o = try parseOpts(gpa, args);
+    var o = try parseOpts(gpa, args, &.{ "--target", "--no-opt", "--regs" });
     defer o.positional.deinit(gpa);
     const path = o.file orelse return report("dump needs a program file", .{});
+    if (o.positional.items.len != 0) return report("dump takes no arguments after the file", .{});
     const arch = o.target orelse compiler.Arch.native() orelse .x86_64;
     var source: []u8 = &.{};
     var p = try loadProgram(gpa, io, path, &source);
@@ -270,7 +292,7 @@ fn cmdDump(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]c
 }
 
 fn cmdFuzz(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]const u8) !void {
-    var o = try parseOpts(gpa, args);
+    var o = try parseOpts(gpa, args, &.{ "--seed", "--count", "--json" });
     defer o.positional.deinit(gpa);
     if (o.file != null) return report("fuzz takes no positional arguments", .{});
     var err_buf: [4096]u8 = undefined;
@@ -289,12 +311,16 @@ fn cmdFuzz(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]c
     if (r.mismatches != 0) return error.Reported;
 }
 
-fn cmdExec(args: []const [:0]const u8) !void {
-    const op: []const u8 = if (args.len > 0) args[0] else "add";
-    const a = if (args.len > 1) std.fmt.parseInt(i64, args[1], 10) catch 40 else 40;
-    const b = if (args.len > 2) std.fmt.parseInt(i64, args[2], 10) catch 2 else 2;
+fn cmdExec(out: *Writer, args: []const [:0]const u8) !void {
+    if (args.len != 3) return report("expected: exec <add|sub|mul> <a> <b>", .{});
+    const op: []const u8 = args[0];
+    for ([_][]const u8{ "add", "sub", "mul" }) |known| {
+        if (std.mem.eql(u8, op, known)) break;
+    } else return report("unknown operation '{s}' (use add, sub or mul)", .{op});
+    const a = parseArg(args[1]) orelse return report("invalid integer argument '{s}'", .{args[1]});
+    const b = parseArg(args[2]) orelse return report("invalid integer argument '{s}'", .{args[2]});
 
-    std.debug.print("Obsidian Micro-JIT: Assembling machine code for '{s}({d}, {d})' on {s}...\n", .{
+    try out.print("Obsidian Micro-JIT: Assembling machine code for '{s}({d}, {d})' on {s}...\n", .{
         op, a, b, @tagName(builtin.cpu.arch),
     });
 
@@ -321,23 +347,22 @@ fn cmdExec(args: []const [:0]const u8) !void {
         }
         asm_arm.ret();
     } else {
-        std.debug.print("Unsupported architecture for native JIT execution.\n", .{});
-        return;
+        return report("no native JIT back end for {t}", .{builtin.cpu.arch});
     }
 
-    std.debug.print("Emitted {d} bytes of native machine code: ", .{buf.len});
+    try out.print("Emitted {d} bytes of native machine code: ", .{buf.len});
     for (buf.code[0..buf.len]) |byte| {
-        std.debug.print("{x:0>2} ", .{byte});
+        try out.print("{x:0>2} ", .{byte});
     }
-    std.debug.print("\n", .{});
+    try out.writeAll("\n");
 
     var engine = try jit.JitEngine.init();
     defer engine.deinit();
 
-    try engine.loadCode(buf.code[0..buf.len]);
+    try engine.loadCode(try buf.finished());
     if (engine.getFunction()) |fun| {
         const res = fun(a, b);
-        std.debug.print("Result of JIT-compiled execution: {d}\n", .{res});
+        try out.print("Result of JIT-compiled execution: {d}\n", .{res});
     }
 }
 
@@ -347,7 +372,7 @@ fn elapsedNs(io: std.Io, t0: std.Io.Clock.Timestamp) u64 {
 }
 
 fn cmdBench(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]const u8) !void {
-    var o = try parseOpts(gpa, args);
+    var o = try parseOpts(gpa, args, &.{"--json"});
     defer o.positional.deinit(gpa);
     if (o.file != null) return report("bench takes no positional arguments", .{});
     if (compiler.Arch.native() == null) return report("no native JIT back end for {t}", .{builtin.cpu.arch});
@@ -366,7 +391,7 @@ fn cmdBench(gpa: std.mem.Allocator, io: std.Io, out: *Writer, args: []const [:0]
     }
     var engine = try jit.JitEngine.init();
     defer engine.deinit();
-    try engine.loadCode(buf.code[0..buf.len]);
+    try engine.loadCode(try buf.finished());
     const fun = engine.getFunction().?;
     const calls: u64 = 1_000_000;
     var sum: i64 = 0;

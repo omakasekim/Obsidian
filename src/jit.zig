@@ -28,6 +28,7 @@ pub const JitEngine = struct {
     }
 
     pub fn loadCode(self: *JitEngine, code: []const u8) !void {
+        if (code.len == 0) return error.EmptyCode;
         if (code.len > self.page.len) return error.CodeTooLarge;
         try self.mem.update(code);
         self.is_executable = true;
@@ -77,6 +78,8 @@ test "JitEngine reloads code in place" {
 
     var jit = try JitEngine.init();
     defer jit.deinit();
+    try std.testing.expect(jit.getFunction() == null);
+    try std.testing.expectError(error.EmptyCode, jit.loadCode(&.{}));
     try std.testing.expect(jit.getFunction() == null);
     try jit.loadCode(add.code[0..add.len]);
     try std.testing.expectEqual(@as(i64, 42), jit.getFunction().?(40, 2));

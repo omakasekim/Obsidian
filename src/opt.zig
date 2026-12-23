@@ -88,16 +88,13 @@ fn mapResolve(s: *FoldState, v: ir.VReg) ir.VReg {
 /// Block-local constant propagation and folding plus copy propagation.
 pub fn foldConstants(gpa: std.mem.Allocator, f: *ir.Function, stats: *Stats) !void {
     const n = f.num_vregs;
-    var st: FoldState = .{
-        .known = try gpa.alloc(?i64, n),
-        .copy = try gpa.alloc(?CopyEntry, n),
-        .gen = try gpa.alloc(u32, n),
-    };
-    defer {
-        gpa.free(st.known);
-        gpa.free(st.copy);
-        gpa.free(st.gen);
-    }
+    const known = try gpa.alloc(?i64, n);
+    defer gpa.free(known);
+    const copy = try gpa.alloc(?CopyEntry, n);
+    defer gpa.free(copy);
+    const gen = try gpa.alloc(u32, n);
+    defer gpa.free(gen);
+    var st: FoldState = .{ .known = known, .copy = copy, .gen = gen };
     st.reset();
     @memset(st.gen, 0);
     var remove = try BitSet.initEmpty(gpa, f.insts.items.len);

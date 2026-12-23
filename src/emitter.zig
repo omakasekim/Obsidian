@@ -9,6 +9,9 @@ pub const Arch = enum {
 pub const Buffer = struct {
     code: [4096]u8,
     len: usize,
+    /// True once a byte did not fit. The code is incomplete then and must not
+    /// be run; `finished` checks this.
+    overflowed: bool = false,
 
     pub fn init() Buffer {
         return .{
@@ -17,11 +20,17 @@ pub const Buffer = struct {
         };
     }
 
+    /// The emitted code, or an error when it did not fit into the buffer.
+    pub fn finished(self: *const Buffer) error{CodeTooLarge}![]const u8 {
+        if (self.overflowed) return error.CodeTooLarge;
+        return self.code[0..self.len];
+    }
+
     pub fn emitByte(self: *Buffer, b: u8) void {
         if (self.len < self.code.len) {
             self.code[self.len] = b;
             self.len += 1;
-        }
+        } else self.overflowed = true;
     }
 
     pub fn emitBytes(self: *Buffer, bytes: []const u8) void {
@@ -139,4 +148,13 @@ test "AArch64 Machine Code Encoding" {
     // 0xD65F03C0 in little endian = C0 03 5F D6
     try std.testing.expectEqual(@as(u8, 0xC0), buf.code[4]);
     try std.testing.expectEqual(@as(u8, 0xD6), buf.code[7]);
+}
+
+test "a full buffer reports the overflow instead of running truncated code" {
+    var buf = Buffer.init();
+    var a = X86Assembler.init(&buf);
+    for (0..buf.code.len) |_| a.ret();
+    try std.testing.expectEqual(buf.code.len, (try buf.finished()).len);
+    a.ret();
+    try std.testing.expectError(error.CodeTooLarge, buf.finished());
 }

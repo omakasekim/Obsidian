@@ -126,7 +126,9 @@ pub fn buildIntervals(gpa: std.mem.Allocator, f: *const ir.Function) !struct { i
             return a.vreg < b.vreg;
         }
     }.lt);
-    return .{ .intervals = try list.toOwnedSlice(gpa), .calls = try calls.toOwnedSlice(gpa) };
+    const intervals = try list.toOwnedSlice(gpa);
+    errdefer gpa.free(intervals);
+    return .{ .intervals = intervals, .calls = try calls.toOwnedSlice(gpa) };
 }
 
 pub fn usePos(inst_index: u32) u32 {

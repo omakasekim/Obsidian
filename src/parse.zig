@@ -85,11 +85,17 @@ fn tokenize(line: []const u8, out: *[max_line_tokens]Token, diag: *Diagnostic) E
     return out[0..n];
 }
 
-fn parseInt(text: []const u8) ?i64 {
+/// Parses a decimal or `0x` integer. Hex literals may use all 64 bits;
+/// negative ones must fit in an i64.
+pub fn parseInt(text: []const u8) ?i64 {
+    // std.fmt.parseInt would skip underscores and read `1_0` as 10.
+    if (text.len == 0 or std.mem.indexOfScalar(u8, text, '_') != null) return null;
     const neg = text[0] == '-';
     const body = if (neg) text[1..] else text;
     if (body.len > 2 and body[0] == '0' and (body[1] == 'x' or body[1] == 'X')) {
+        if (!std.ascii.isHex(body[2])) return null; // a sign after 0x
         const u = std.fmt.parseInt(u64, body[2..], 16) catch return null;
+        if (neg and u > 1 << 63) return null;
         const v: i64 = @bitCast(u);
         return if (neg) 0 -% v else v;
     }
@@ -407,6 +413,8 @@ test "parser reports precise diagnostics for hostile input" {
         .{ .src = "fn f(a) {\n jmp nowhere\n}", .line = 2, .msg = "undefined label" },
         .{ .src = "fn f(a) {\nl:\nl:\n ret a\n}", .line = 3, .msg = "duplicate label" },
         .{ .src = "fn f(a) {\n x = 99999999999999999999\n ret x\n}", .line = 2, .msg = "invalid or out-of-range integer" },
+        .{ .src = "fn f(a) {\n x = 1_0\n ret x\n}", .line = 2, .msg = "invalid or out-of-range integer" },
+        .{ .src = "fn f(a) {\n x = -0x8000000000000001\n ret x\n}", .line = 2, .msg = "invalid or out-of-range integer" },
         .{ .src = "fn f(a) {\n x = call nope(a)\n ret x\n}", .line = 2, .msg = "unknown function" },
         .{ .src = "fn f(a) {\n x = call max(a)\n ret x\n}", .line = 2, .msg = "wrong number of arguments" },
         .{ .src = "fn f(a) {\n x = add a, a\n}", .line = 0, .msg = "the function can run past its last statement (end it with ret or jmp)" },
