@@ -4,7 +4,7 @@ Obsidian is a dual-target (x86_64 / AArch64) micro-JIT machine code assembler an
 
 ## Overview
 
-Obsidian provides a zero-dependency, bare-metal intermediate representation lowering layer. It emits valid machine code bytes directly into memory buffers, switches memory protection flags from writable to executable, and dispatches native function pointers with sub-3 nanosecond calling overhead.
+Obsidian provides a zero-dependency, bare-metal intermediate representation lowering layer. It emits valid machine code bytes directly into memory buffers, switches memory protection flags from writable to executable, and dispatches native function pointers with a calling overhead of about one nanosecond.
 
 ## Architecture
 
@@ -14,14 +14,14 @@ Obsidian provides a zero-dependency, bare-metal intermediate representation lowe
 
 ## Performance
 
-- **Invocation Latency**: about 0.7 to 1.2 ns per JIT call on an Apple Silicon Mac and about 1.1 ns on the GitHub ubuntu x86_64 runner (`obsidian bench --json`, `call_overhead_ns`).
-- **Compile Speed**: about 14 to 19 microseconds to optimize, allocate, emit and load the benchmark program into a fresh mapping (`compile_us`), and about 5 microseconds when it is loaded into a reused `CodePool` (`pooled_compile_us`). JIT code runs the benchmark loop about 30 times faster than the IR interpreter.
-- **Load Time**: loading 64 bytes of code into a fresh `ExecMemory` mapping costs about 6 to 8 microseconds on an Apple Silicon Mac (`load_us`, mostly `mmap`/`munmap` and first-touch page faults); a `CodePool` load plus release costs about 0.4 microseconds (`pooled_load_us`) because it maps nothing.
+- **Invocation Latency**: about 0.7 to 1.4 ns per JIT call on an Apple Silicon Mac and about 1.1 ns on the GitHub ubuntu x86_64 runner (`obsidian bench --json`, `call_overhead_ns`).
+- **Compile Speed**: about 7 to 14 microseconds to optimize, allocate, emit and load the benchmark program into a fresh mapping (`compile_us`), and about 3 to 6 microseconds when it is loaded into a reused `CodePool` (`pooled_compile_us`). JIT code runs the benchmark loop about 25 to 35 times faster than the IR interpreter. The ranges are repeated runs on one Apple Silicon Mac, idle and busy.
+- **Load Time**: loading 64 bytes of code into a fresh `ExecMemory` mapping costs about 4 to 8 microseconds on an Apple Silicon Mac (`load_us`, mostly `mmap`/`munmap` and first-touch page faults); a `CodePool` load plus release costs about 0.3 to 0.4 microseconds (`pooled_load_us`) because it maps nothing.
 
 ## Building
 
 ```bash
-# Run unit tests
+# Run unit and command-line tests
 zig build test
 
 # Build optimized binary
@@ -90,12 +90,14 @@ done:
 }
 ```
 
-Operands may be variables or integer literals (decimal or `0x` hex, optionally negative). Comments start with `#` or `//`. Host functions available to `call`: `abs(x)`, `min(a, b)`, `max(a, b)`, `gcd(a, b)`, `clamp(x, lo, hi)`. Parse errors report the line and the offending name.
+Operands may be variables or integer literals (decimal or `0x` hex, optionally negative, without digit separators; hex may use all 64 bits, so `0xFFFFFFFFFFFFFFFF` is -1). Comments start with `#` or `//`. Host functions available to `call`: `abs(x)`, `min(a, b)`, `max(a, b)`, `gcd(a, b)`, `clamp(x, lo, hi)`. Parse errors report the line and the offending name.
 
 ### Commands
 
 ```bash
-# Compile with the JIT and run; --check also runs the interpreter and compares
+# Compile with the JIT and run; --check runs the interpreter first and compares.
+# The interpreter gives up after a billion steps, so --check and --interp end
+# even when the program does not; plain `run` has no such limit.
 ./zig-out/bin/obsidian run examples/collatz.oir 27 --check
 ./zig-out/bin/obsidian run examples/fib.oir 90 --interp
 
@@ -131,11 +133,13 @@ Example `dump` excerpt (x86_64):
   001d:  49 01 f9                       add r9, rdi
 ```
 
+Every command exits with 0 on success and 1 on any error: bad usage, an unknown option, an invalid number, a program that does not parse, a mismatch, or output that cannot be written. Errors go to stderr, results to stdout.
+
 `bench --json` prints one JSON object with the fields `version`, `arch`, `os`, `wx_strategy`, `mode`, `call_iterations`, `call_overhead_ns`, `compile_iterations`, `compile_us`, `pooled_compile_us`, `code_bytes`, `load_iterations`, `load_us`, `pooled_load_us`, `jit_loop_iterations`, `jit_ns_per_iter`, `interp_loop_iterations`, `interp_ns_per_iter` and `speedup`.
 
 ### Testing
 
-`zig build test` runs unit tests for every module, including golden encodings for both instruction sets, W^X checks that query the live page protection (`mach_vm_region` on macOS, `/proc/self/maps` on Linux), parser diagnostics and random-input robustness, allocator verification under every register limit, and a differential test over 300 random programs. On Apple Silicon the x86_64 back end can also be executed under Rosetta:
+`zig build test` runs unit tests for every module, including golden encodings for both instruction sets, W^X checks that query the live page protection (`mach_vm_region` on macOS, `/proc/self/maps` on Linux), parser diagnostics and random-input robustness, allocator verification under every register limit, a differential test over 300 random programs, a test that makes every single allocation fail in turn, and checks of the command line (messages and exit codes). On Apple Silicon the x86_64 back end can also be executed under Rosetta:
 
 ```bash
 zig build test -Dtarget=x86_64-macos -frosetta

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Parse errors printed garbage instead of the offending name: the message was written after the source text had been freed.
+- `run --check` hung on a program that never ends. The interpreter now runs first and reports `FuelExhausted`.
+- `exec` ran `add` for an unknown operation and used 40 and 2 for arguments that were missing or not numbers. All of these are errors now, and the result goes to stdout instead of stderr.
+- An unknown command, or none, exited with 0. Options a command does not use (`run --seed`, `dump --interp`) and extra arguments to `dump` and `exec` were ignored. Output that could not be written was not reported. All exit with 1 now.
+- `1_0` was read as 10, and a negative hex literal outside the 64-bit range wrapped around. Both are errors.
+- Running out of memory during liveness analysis, constant folding or interval building leaked memory.
+- `emitter.Buffer` silently dropped bytes past its 4096-byte capacity, so truncated code could be run. `Buffer.finished` returns `error.CodeTooLarge` in that case. The engine behind `exec` also rejects empty code.
+
+### Added
+- Tests that fail every allocation in turn, and tests of the command line (messages and exit codes), both part of `zig build test`.
+
+### Changed
+- The README performance figures were measured again.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added
