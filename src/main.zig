@@ -15,7 +15,7 @@ pub const parse = @import("parse.zig");
 pub const listing = @import("listing.zig");
 pub const fuzz = @import("fuzz.zig");
 
-pub const version = "0.3.1";
+pub const version = "0.3.2";
 
 const Writer = std.Io.Writer;
 
