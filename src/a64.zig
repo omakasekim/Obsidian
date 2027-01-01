@@ -200,6 +200,11 @@ pub const Assembler = struct {
         return s;
     }
 
+    /// b.cond over the next instruction.
+    pub fn bcondSkip(self: *Assembler, c: Cond) !void {
+        try self.word(0x54000040 | @as(u32, @backingInt(c)), "b.{t} .+8", .{c});
+    }
+
     pub fn patchBranch(self: *Assembler, at: usize, target: usize) !void {
         const delta: i64 = @divExact(@as(i64, @intCast(target)) - @as(i64, @intCast(at)), 4);
         const slot = self.code.items[at..][0..4];
@@ -331,6 +336,17 @@ const Gen = struct {
 
 /// Generates AArch64 machine code for an allocated function.
 pub fn generate(gpa: std.mem.Allocator, f: *const ir.Function, alloc: *const regalloc.Allocation, listing: ?*Listing) ![]u8 {
+    const mark = if (listing) |l| l.mark() else undefined;
+    return generateCode(gpa, f, alloc, listing, false) catch |e| {
+        if (e != error.BranchOutOfRange) return e;
+        if (listing) |l| l.rewind(mark);
+        return generateCode(gpa, f, alloc, listing, true);
+    };
+}
+
+/// `b.cond` reaches 1 MiB. With `far`, a conditional branch is emitted as the
+/// inverted condition over a `b`, which reaches 128 MiB.
+fn generateCode(gpa: std.mem.Allocator, f: *const ir.Function, alloc: *const regalloc.Allocation, listing: ?*Listing, far: bool) ![]u8 {
     const ncs: u32 = @intCast(alloc.callee_saved_used.len);
     if (alloc.num_slots + ncs >= 4096) return error.FrameTooLarge;
     const frame: u32 = std.mem.alignForward(u32, 8 * (alloc.num_slots + ncs), 16);
@@ -409,7 +425,13 @@ pub fn generate(gpa: std.mem.Allocator, f: *const ir.Function, alloc: *const reg
                 const x = try g.useReg(br.lhs, scratch0);
                 const y = try g.useReg(br.rhs, scratch1);
                 try a.cmp(x, y);
-                try fixups.append(gpa, .{ .at = try a.bcond(Cond.fromCond(br.cond), br.target), .label = br.target });
+                const c = Cond.fromCond(br.cond);
+                if (far) {
+                    try a.bcondSkip(c.invert());
+                    try fixups.append(gpa, .{ .at = try a.b(br.target), .label = br.target });
+                } else {
+                    try fixups.append(gpa, .{ .at = try a.bcond(c, br.target), .label = br.target });
+                }
             },
             .jmp => |l| try fixups.append(gpa, .{ .at = try a.b(l), .label = l }),
             .call => |c| {
@@ -430,6 +452,47 @@ pub fn generate(gpa: std.mem.Allocator, f: *const ir.Function, alloc: *const reg
     }
     for (fixups.items) |fx| try a.patchBranch(fx.at, label_off[fx.label]);
     return a.code.toOwnedSlice(gpa);
+}
+
+test "a conditional branch over more than 1 MiB of code reaches its target" {
+    const gpa = std.testing.allocator;
+    // br lt %0, %0, L0; <many constants>; L0: ret %0
+    var f = ir.Function.init(1);
+    defer f.deinit(gpa);
+    const done = f.newLabel();
+    const t = f.newVReg();
+    try f.append(gpa, .{ .br = .{ .cond = .lt, .lhs = 0, .rhs = 0, .target = done } });
+    for (0..ir.max_insts - 3) |_| try f.append(gpa, .{ .iconst = .{ .dst = t, .value = 0x0123_4567_89AB_CDEF } });
+    try f.append(gpa, .{ .label = done });
+    try f.append(gpa, .{ .ret = 0 });
+    try f.validate();
+    // Without registers every operand goes through a stack slot.
+    var alloc = try regalloc.allocate(gpa, &f, register_set, .{ .max_regs = 0 });
+    defer alloc.deinit(gpa);
+    var listing = Listing.init(gpa);
+    defer listing.deinit();
+    const code = try generate(gpa, &f, &alloc, &listing);
+    defer gpa.free(code);
+    try std.testing.expect(code.len > 1 << 20);
+
+    // Every instruction is listed once, and both branches are resolved.
+    var covered: usize = 0;
+    var at: usize = 0;
+    for (listing.lines.items) |line| {
+        if (line.kind != .insn) continue;
+        try std.testing.expectEqual(covered, line.offset);
+        covered += line.len;
+        if (std.mem.startsWith(u8, listing.lineText(line), "b.")) at = line.offset;
+    }
+    try std.testing.expectEqual(code.len, covered);
+    const skip = std.mem.readInt(u32, code[at..][0..4], .little);
+    const jump = std.mem.readInt(u32, code[at + 4 ..][0..4], .little);
+    try std.testing.expectEqual(@as(u32, 0x5400004A), skip); // b.ge +8
+    try std.testing.expectEqual(@as(u32, 0x14000000), jump & 0xFC000000);
+    const target = at + 4 + 4 * @as(usize, jump & 0x03FFFFFF);
+    // ldr x0, [sp, #slot] starts the code of `ret`.
+    try std.testing.expectEqual(@as(u32, 0xF94003E0), std.mem.readInt(u32, code[target..][0..4], .little) & 0xFFC003FF);
+    try std.testing.expectEqual(@as(u32, 0xD65F03C0), std.mem.readInt(u32, code[code.len - 4 ..][0..4], .little));
 }
 
 fn expectWords(expected: []const u32, comptime emit: anytype) !void {

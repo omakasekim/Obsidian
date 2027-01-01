@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- AArch64: a program with more than 1 MiB of machine code, which the IR limit of 65536 instructions allows, failed to compile with `BranchOutOfRange` when a conditional branch crossed it. Such programs are now compiled with longer branches. Code of programs that compiled before is unchanged.
+
 ## [0.3.1] - 2026-12-24
 
 ### Fixed

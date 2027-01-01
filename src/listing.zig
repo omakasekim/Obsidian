@@ -43,6 +43,18 @@ pub const Listing = struct {
         });
     }
 
+    pub const Mark = struct { lines: usize, text: usize };
+
+    pub fn mark(self: *const Listing) Mark {
+        return .{ .lines = self.lines.items.len, .text = self.text.items.len };
+    }
+
+    /// Drops everything recorded since `to`.
+    pub fn rewind(self: *Listing, to: Mark) void {
+        self.lines.shrinkRetainingCapacity(to.lines);
+        self.text.shrinkRetainingCapacity(to.text);
+    }
+
     pub fn lineText(self: *const Listing, line: Line) []const u8 {
         return self.text.items[line.text_start..line.text_end];
     }
